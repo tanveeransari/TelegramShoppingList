@@ -4,12 +4,17 @@
 - Create a new Telegram bot token in BotFather (don’t hardcode it in code).
 - This bot uses **long polling**, so you only need inbound **SSH (22)** to the instance.
 
-## Deploy on an Ubuntu EC2 instance (recommended)
+## Deploy on an Amazon Linux EC2 instance
 
 ### 1) Install dependencies
 ```bash
-sudo apt update
-sudo apt install -y python3-venv git
+# Amazon Linux 2
+sudo yum update -y
+sudo yum install -y python3 git
+
+# Amazon Linux 2023
+# sudo dnf update -y
+# sudo dnf install -y python3 python3-venv git
 ```
 
 ### 2) Copy code onto the instance
@@ -21,7 +26,7 @@ cd TelegramShoppingList
 
 Option B (SCP from your laptop):
 ```bash
-scp -r TelegramShoppingList ubuntu@<EC2_PUBLIC_IP>:/home/ubuntu/
+scp -r TelegramShoppingList ec2-user@<EC2_PUBLIC_IP>:/home/ec2-user/
 ```
 
 ### 3) Create venv + install packages
@@ -36,7 +41,7 @@ pip install -r requirements.txt
 ### 4) Create a persistent DB directory
 ```bash
 sudo mkdir -p /var/lib/telegram-shopping-list
-sudo chown -R ubuntu:ubuntu /var/lib/telegram-shopping-list
+sudo chown -R ec2-user:ec2-user /var/lib/telegram-shopping-list
 ```
 
 ### 5) Run once manually (sanity check)
@@ -75,9 +80,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/ubuntu/TelegramShoppingList
+User=ec2-user
+WorkingDirectory=/home/ec2-user/TelegramShoppingList
 EnvironmentFile=/etc/telegram-shopping-list.env
-ExecStart=/home/ubuntu/TelegramShoppingList/.venv/bin/python /home/ubuntu/TelegramShoppingList/bot.py
+ExecStart=/home/ec2-user/TelegramShoppingList/.venv/bin/python /home/ec2-user/TelegramShoppingList/bot.py
 Restart=always
 RestartSec=3
 
