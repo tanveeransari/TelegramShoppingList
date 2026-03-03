@@ -1,65 +1,101 @@
 import logging
+import os
+import sqlite3
+from pathlib import Path
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+)
 
-# Enable logging
-logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+# ----------------------------------------------------------------------
+# Logging
+# ----------------------------------------------------------------------
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+)
 logger = logging.getLogger(__name__)
 
-# In-memory shopping list: {item: (quantity, bought)}
-shopping_list = {}
+# ----------------------------------------------------------------------
+# SQLite persistence
+# ----------------------------------------------------------------------
+DB_FILE = Path(os.environ.get("SHOPPING_DB_PATH", Path(__file__).resolve().with_name("shopping.db")))
+conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+cursor = conn.cursor()
 
+def init_db() -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS items (
+            item TEXT PRIMARY KEY,
+            quantity INTEGER NOT NULL,
+            bought INTEGER NOT NULL   -- 1 = bought, 0 = pending
+        )
+        """
+    )
+    conn.commit()
 
-# Helper: Format the list for display
-def format_list():
-    if not shopping_list:
-        return "🛒 *Shopping List is empty!*"
+def load_list() -> dict:
+    """Return {item: (quantity, bought_bool)} from DB."""
+    cursor.execute("SELECT item, quantity, bought FROM items")
+    return {row[0]: (row[1], bool(row[2])) for row in cursor.fetchall()}
 
-    lines = ["🛒 *Shopping List*:\n"]
+def save_db() -> None:
+    """Write current shopping_list back to DB (called after every mutation)."""
+    cursor.execute("DELETE FROM items")  # simple replace-all
     for item, (qty, bought) in shopping_list.items():
-        status = "✅" if bought else "⏳"
+        cursor.execute(
+            "INSERT INTO items (item, quantity, bought) VALUES (?, ?, ?)",
+            (item, qty, int(bought)),
+        )
+    conn.commit()
+
+# Global in-memory cache (still used for speed)
+shopping_list: dict = {}
+
+# ----------------------------------------------------------------------
+# Helper: pretty-print the list
+# ----------------------------------------------------------------------
+def format_list() -> str:
+    if not shopping_list:
+        return "Shopping List is empty!"
+    lines = ["*Shopping List*\n"]
+    for item, (qty, bought) in shopping_list.items():
+        status = "Bought" if bought else "Pending"
         item_text = f"~~{item}~~" if bought else item
         lines.append(f"{status} {item_text} — `{qty}`")
     return "\n".join(lines)
-
-
-# Start command
+# ----------------------------------------------------------------------
+# Bot commands
+# ----------------------------------------------------------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "🛍️ *Shared Shopping List Bot*\n\n"
-        "Commands:\n"
-        "/list - View the list\n"
-        "/add <item> [quantity] - Add item\n"
-        "/remove <item> - Remove item\n"
-        "/qty <item> <new_qty> - Change quantity\n"
-        "/buy <item> - Mark as bought\n"
-        "/unbuy <item> - Unmark as bought\n\n"
-        "_Anyone using this bot sees the same list!_",
-        parse_mode='Markdown'
+    text = (
+        "<b>Shared Shopping List Bot</b>\n\n"
+        "<b>Commands:</b>\n"
+        "/list – view list\n"
+        "/add &lt;item&gt; [qty] – add (default qty 1)\n"
+        "/remove &lt;item&gt; – delete\n"
+        "/qty &lt;item&gt; &lt;new_qty&gt; – change quantity\n"
+        "/buy &lt;item&gt; – mark bought\n"
+        "/unbuy &lt;item&gt; – unmark\n"
+        "/menu – interactive list\n"
+        "/clear — remove all bought items\n" 
+        "/help – show this"
     )
+    await update.message.reply_text(text, parse_mode="HTML")
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "*Available commands*\n"
-        "/list – show list\n"
-        "/add <item> [qty] – add item\n"
-        "/remove <item> – delete item\n"
-        "/qty <item> <n> – set quantity\n"
-        "/buy <item> – mark bought\n"
-        "/unbuy <item> – unmark\n"
-        "/menu – interactive list",
-        parse_mode='Markdown'
-    )
+    await start(update, context)  # now safe
 
-# View list
 async def view_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(format_list(), parse_mode='Markdown')
+    await update.message.reply_text(format_list(), parse_mode="Markdown")
 
-
-# Add item
+# --------------------- ADD ---------------------
 async def add_item(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("❌ Usage: `/add <item> [quantity]`", parse_mode='Markdown')
+        await update.message.reply_text("Usage: `/add <item> [quantity]`", parse_mode="Markdown")
         return
 
     item = context.args[0].strip().lower()
@@ -70,37 +106,34 @@ async def add_item(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if qty <= 0:
                 raise ValueError
         except ValueError:
-            await update.message.reply_text("❌ Quantity must be a positive number.")
+            await update.message.reply_text("Quantity must be a positive integer.")
             return
 
-    if item in shopping_list:
-        old_qty, bought = shopping_list[item]
-        shopping_list[item] = (old_qty + qty, bought)
-        await update.message.reply_text(f"➕ Added {qty} more `{item}` → Total: `{old_qty + qty}`",
-                                        parse_mode='Markdown')
-    else:
-        shopping_list[item] = (qty, False)
-        await update.message.reply_text(f"✅ Added `{item}` × `{qty}`", parse_mode='Markdown')
+    old = shopping_list.get(item, (0, False))
+    shopping_list[item] = (old[0] + qty, old[1])
+    save_db()
+    await update.message.reply_text(
+        f"Added `{qty}` × `{item}` → total `{old[0] + qty}`", parse_mode="Markdown"
+    )
 
-
-# Remove item
+# --------------------- REMOVE ---------------------
 async def remove_item(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("❌ Usage: `/remove <item>`", parse_mode='Markdown')
+        await update.message.reply_text("Usage: `/remove <item>`", parse_mode="Markdown")
         return
 
     item = context.args[0].strip().lower()
     if item in shopping_list:
         del shopping_list[item]
-        await update.message.reply_text(f"🗑️ Removed `{item}`", parse_mode='Markdown')
+        save_db()
+        await update.message.reply_text(f"Removed `{item}`", parse_mode="Markdown")
     else:
-        await update.message.reply_text(f"❌ `{item}` not in list.", parse_mode='Markdown')
+        await update.message.reply_text(f"`{item}` not found.", parse_mode="Markdown")
 
-
-# Change quantity
+# --------------------- CHANGE QTY ---------------------
 async def change_qty(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(context.args) < 2:
-        await update.message.reply_text("❌ Usage: `/qty <item> <new_quantity>`", parse_mode='Markdown')
+        await update.message.reply_text("Usage: `/qty <item> <new_qty>`", parse_mode="Markdown")
         return
 
     item = context.args[0].strip().lower()
@@ -109,122 +142,141 @@ async def change_qty(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if new_qty <= 0:
             raise ValueError
     except ValueError:
-        await update.message.reply_text("❌ Quantity must be a positive number.")
+        await update.message.reply_text("New quantity must be a positive integer.")
         return
 
     if item in shopping_list:
         _, bought = shopping_list[item]
         shopping_list[item] = (new_qty, bought)
-        await update.message.reply_text(f"🔢 `{item}` → `{new_qty}`", parse_mode='Markdown')
+        save_db()
+        await update.message.reply_text(f"`{item}` → `{new_qty}`", parse_mode="Markdown")
     else:
-        await update.message.reply_text(f"❌ `{item}` not in list.", parse_mode='Markdown')
+        await update.message.reply_text(f"`{item}` not in list.", parse_mode="Markdown")
 
-
-# Mark as bought
+# --------------------- BUY / UNBUY ---------------------
 async def buy_item(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("❌ Usage: `/buy <item>`", parse_mode='Markdown')
+        await update.message.reply_text("Usage: `/buy <item>`", parse_mode="Markdown")
         return
 
     item = context.args[0].strip().lower()
     if item in shopping_list:
         qty, _ = shopping_list[item]
         shopping_list[item] = (qty, True)
-        await update.message.reply_text(f"✅ *Bought:* ~~{item}~~ × `{qty}`", parse_mode='Markdown')
+        save_db()
+        await update.message.reply_text(f"*Bought:* ~~{item}~~ × `{qty}`", parse_mode="Markdown")
     else:
-        await update.message.reply_text(f"❌ `{item}` not in list.", parse_mode='Markdown')
+        await update.message.reply_text(f"`{item}` not found.", parse_mode="Markdown")
 
-
-# Unmark as bought
 async def unbuy_item(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("❌ Usage: `/unbuy <item>`", parse_mode='Markdown')
+        await update.message.reply_text("Usage: `/unbuy <item>`", parse_mode="Markdown")
         return
 
     item = context.args[0].strip().lower()
     if item in shopping_list:
         qty, _ = shopping_list[item]
         shopping_list[item] = (qty, False)
-        await update.message.reply_text(f"⏳ *Back to list:* {item} × `{qty}`", parse_mode='Markdown')
+        save_db()
+        await update.message.reply_text(f"*Back to list:* {item} × `{qty}`", parse_mode="Markdown")
     else:
-        await update.message.reply_text(f"❌ `{item}` not in list.", parse_mode='Markdown')
+        await update.message.reply_text(f"`{item}` not found.", parse_mode="Markdown")
+# --------------------------------------------------------------
+# CLEAR BOUGHT ITEMS
+# --------------------------------------------------------------
+async def clear_bought(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Remove all items that are marked as bought."""
+    bought_items = [item for item, (_, bought) in shopping_list.items() if bought]
+    
+    if not bought_items:
+        await update.message.reply_text(
+            "No bought items to clear.", parse_mode="Markdown"
+        )
+        return
 
+    # Remove them from the dict
+    for item in bought_items:
+        del shopping_list[item]
 
-# Optional: Inline list with buttons (bonus!)
+    save_db()   # persist
+
+    # Nice summary
+    names = ", ".join(f"`{i}`" for i in bought_items)
+    await update.message.reply_text(
+        f"Cleared {len(bought_items)} bought item(s): {names}",
+        parse_mode="Markdown"
+    )
+# --------------------- INTERACTIVE MENU ---------------------
 async def inline_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not shopping_list:
-        await update.message.reply_text("🛒 List is empty!")
+        await update.message.reply_text("List is empty!")
         return
 
     keyboard = []
     for item, (qty, bought) in shopping_list.items():
-        status = "✅" if bought else "⬜"
-        btn_text = f"{status} {item} ({qty})"
-        # Data: action|item
-        if bought:
-            keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"unbuy|{item}")])
-        else:
-            keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"buy|{item}")])
-            keyboard.append([InlineKeyboardButton(f"❌ Remove {item}", callback_data=f"remove|{item}")])
+        status = "Bought" if bought else "Pending"
+        btn = InlineKeyboardButton(f"{status} {item} ({qty})", callback_data=f"toggle|{item}")
+        keyboard.append([btn])
+        if not bought:
+            keyboard.append([InlineKeyboardButton(f"Remove {item}", callback_data=f"remove|{item}")])
 
-    keyboard.append([InlineKeyboardButton("🔄 Refresh", callback_data="refresh")])
-
+    keyboard.append([InlineKeyboardButton("Refresh", callback_data="refresh")])
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await update.message.reply_text("🛒 *Shopping List*", reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text("*Shopping List*", reply_markup=reply_markup, parse_mode="Markdown")
 
-
-# Handle inline button presses
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-
     data = query.data
-    if "|" not in data:
+
+    if data == "refresh":
+        await query.edit_message_text(text=format_list(), parse_mode="Markdown")
         return
 
     action, item = data.split("|", 1)
 
-    if action == "buy" and item in shopping_list:
-        qty, _ = shopping_list[item]
-        shopping_list[item] = (qty, True)
-        await query.edit_message_text(text=format_list(), parse_mode='Markdown')
-
-    elif action == "unbuy" and item in shopping_list:
-        qty, _ = shopping_list[item]
-        shopping_list[item] = (qty, False)
-        await query.edit_message_text(text=format_list(), parse_mode='Markdown')
-
+    if action == "toggle" and item in shopping_list:
+        qty, bought = shopping_list[item]
+        shopping_list[item] = (qty, not bought)
+        save_db()
     elif action == "remove" and item in shopping_list:
         del shopping_list[item]
-        await query.edit_message_text(text=format_list(), parse_mode='Markdown')
+        save_db()
 
-    elif action == "refresh":
-        await query.edit_message_text(text=format_list(), parse_mode='Markdown')
+    await query.edit_message_text(text=format_list(), parse_mode="Markdown")
 
+# ----------------------------------------------------------------------
+# Main entry point
+# ----------------------------------------------------------------------
+def main() -> None:
+    # ---- 1. Init DB & load data ----
+    init_db()
+    global shopping_list
+    shopping_list = load_list()
+    logger.info(f"Loaded {len(shopping_list)} items from DB.")
 
-# Main
-def main():
-    # Replace 'YOUR_TOKEN' with your bot token from @BotFather
-    application = Application.builder().token("8158003892:AAHeJ3Rejp9yCAh7_8IHruW8-jxzcc22LEU").build()
+    # ---- 2. Build bot ----
+    TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not TOKEN:
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable.")
+    app = Application.builder().token(TOKEN).build()
 
-    # Commands
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("list", view_list))
-    application.add_handler(CommandHandler("add", add_item))
-    application.add_handler(CommandHandler("remove", remove_item))
-    application.add_handler(CommandHandler("qty", change_qty))
-    application.add_handler(CommandHandler("buy", buy_item))
-    application.add_handler(CommandHandler("unbuy", unbuy_item))
-    application.add_handler(CommandHandler("menu", inline_list))  # Bonus interactive menu
-    application.add_handler(CommandHandler("help", help_cmd))
+    # ---- 3. Register handlers ----
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("list", view_list))
+    app.add_handler(CommandHandler("add", add_item))
+    app.add_handler(CommandHandler("remove", remove_item))
+    app.add_handler(CommandHandler("qty", change_qty))
+    app.add_handler(CommandHandler("buy", buy_item))
+    app.add_handler(CommandHandler("unbuy", unbuy_item))
+    app.add_handler(CommandHandler("menu", inline_list))
+    app.add_handler(CommandHandler("clear", clear_bought))
+    app.add_handler(CallbackQueryHandler(button_handler))
 
-    # Inline buttons
-    application.add_handler(CallbackQueryHandler(button_handler))
+    # ---- 4. Run ----
+    logger.info("Bot is starting...")
+    app.run_polling()
 
-    # Start the bot
-    print("Bot is running...")
-    application.run_polling()
-
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
